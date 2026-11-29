@@ -3238,6 +3238,21 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
         for(const auto& y : x.Proxies)
             groupGenerate(y, nodelist, filtered_nodelist, true, ext);
 
+        // Clash only: add dialer-proxy to every node selected into this group
+        // (set via !!RELAY= / dialer-proxy); a node's own dialer-proxy is kept
+        if(!clashR && !x.DialerProxy.empty())
+        {
+            for(auto &&proxy_node : proxies)
+            {
+                const YAML::Node &cnode = proxy_node;
+                if(cnode["dialer-proxy"])
+                    continue;
+                const std::string node_name = cnode["name"].as<std::string>();
+                if(std::find(filtered_nodelist.begin(), filtered_nodelist.end(), node_name) != filtered_nodelist.end())
+                    proxy_node["dialer-proxy"] = x.DialerProxy;
+            }
+        }
+
         if(!x.UsingProvider.empty())
             singlegroup["use"] = x.UsingProvider;
         else
@@ -3247,6 +3262,8 @@ void proxyToClash(std::vector<Proxy> &nodes, YAML::Node &yamlnode, const ProxyGr
         }
         if(!filtered_nodelist.empty())
             singlegroup["proxies"] = filtered_nodelist;
+        if(!clashR && !x.Icon.empty())
+            singlegroup["icon"] = x.Icon;
         if(group_block)
             singlegroup.SetStyle(YAML::EmitterStyle::Block);
         else
@@ -4155,8 +4172,13 @@ std::string proxyToSurge(std::vector<Proxy> &nodes, const std::string &base_conf
                 group += ",evaluate-before-use=" + x.EvaluateBeforeUse.get_str();
         }
 
+        // icon set via !!ICON= takes precedence over a trailing icon-url in the base template
+        bool surge_icon = !x.Icon.empty() && surge_ver != -3;
+        if(surge_icon)
+            group += ",icon-url=" + x.Icon;
+
         auto iter = original_groups.find(x.Name);
-        if(iter != original_groups.end())
+        if(iter != original_groups.end() && !surge_icon)
         {
             string_array vArray = split(iter->second, ",");
             if(vArray.size() > 1)
@@ -4166,6 +4188,11 @@ std::string proxyToSurge(std::vector<Proxy> &nodes, const std::string &base_conf
                     group += "," + content;
             }
         }
+
+        // Surge only: chain the whole group through another policy/group.
+        // Appended last, after icon-url and other parameters.
+        if(!x.DialerProxy.empty() && surge_ver != -3)
+            group += ",underlying-proxy=" + x.DialerProxy;
 
         ini.set("{NONAME}", x.Name + " = " + group); //insert order
     }
@@ -5724,7 +5751,10 @@ void proxyToQuanX(std::vector<Proxy> &nodes, INIReader &ini, std::vector<Ruleset
             else
                 return false;
         });
-        if(iter != original_groups.end())
+        // icon set via !!ICON= takes precedence over a trailing img-url in the base template
+        if(!x.Icon.empty())
+            filtered_nodelist.emplace_back("img-url=" + x.Icon);
+        else if(iter != original_groups.end())
         {
             string_array vArray = split(iter->second, ",");
             if(vArray.size() > 1)
@@ -6508,6 +6538,9 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
     ini.get_items(original_groups);
     ini.erase_section();
 
+    // (group, dialer group) pairs, written to [Proxy Chain] below
+    std::vector<std::pair<std::string, std::string>> proxy_chains;
+
     for(const ProxyGroupConfig &x : extra_proxy_group)
     {
         string_array filtered_nodelist;
@@ -6542,7 +6575,10 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
             return trim(n.first) == x.Name;
         });
 
-        if(iter != original_groups.end())
+        // icon set via !!ICON= takes precedence over a trailing img-url in the base template
+        if(!x.Icon.empty())
+            filtered_nodelist.emplace_back("img-url=" + x.Icon);
+        else if(iter != original_groups.end())
         {
             string_array vArray = split(iter->second, ",");
             if(vArray.size() > 1)
@@ -6577,6 +6613,18 @@ std::string proxyToLoon(std::vector<Proxy> &nodes, const std::string &base_conf,
         }
 
         ini.set("{NONAME}", x.Name + " = " + group); //insert order
+        if(!x.DialerProxy.empty())
+            proxy_chains.emplace_back(x.Name, x.DialerProxy);
+    }
+
+    // Loon: a group with !!RELAY=B becomes a proxy chain "B,<group>"
+    // (first chain is named "🔗 ChainProxies", further ones get " 2", " 3", ...)
+    for(size_t i = 0; i < proxy_chains.size(); i++)
+    {
+        std::string chain_name = "🔗 ChainProxies";
+        if(i > 0)
+            chain_name += " " + std::to_string(i + 1);
+        ini.set("Proxy Chain", "{NONAME}", chain_name + " = " + proxy_chains[i].second + "," + proxy_chains[i].first + ", udp=true");
     }
 
     if(ext.enable_rule_generator)
